@@ -11,6 +11,30 @@
 #include <cstring>
 #include <thread>
 #include <chrono>
+#include <mutex>
+#include <memory>
+#include <atomic>
+#include <vector>
+#include <algorithm>
+
+#ifdef _DEBUG
+#include <stdio.h>
+#endif
+
+class SerialLogger {
+public:
+    static void Log(const char* msg, int errorCode = 0) {
+#ifdef _DEBUG
+        char buf[256];
+        if (errorCode > 0) {
+           _snprintf_s(buf, sizeof(buf), "[SERIAL] %s (err=%d)", msg, errorCode);
+        } else {
+            _snprintf_s(buf, sizeof(buf), "[SERIAL] %s", msg);
+        }
+        OutputDebugStringA(buf);
+#endif
+    }
+};
 
 class SerialPortImpl
 {
@@ -18,21 +42,71 @@ private:
     HANDLE m_hSerial;
     bool m_connected;
     std::string m_portName;
+    std::mutex m_mutex;
+    int m_readTimeoutMs;
+    int m_writeDelayMs;
+    int m_maxRetryAttempts;
+
+    void ClearBuffers() {
+        if (m_hSerial != INVALID_HANDLE_VALUE) {
+            PurgeComm(m_hSerial, PURGE_RXCLEAR | PURGE_TXCLEAR);
+        }
+    }
+
+    bool SetTimeoutsInternal() {
+        COMMTIMEOUTS timeouts = {0};
+        timeouts.ReadIntervalTimeout = std::max(10, m_readTimeoutMs / 10);
+        timeouts.ReadTotalTimeoutConstant = m_readTimeoutMs;
+        timeouts.ReadTotalTimeoutMultiplier = 2;
+        timeouts.WriteTotalTimeoutConstant = m_readTimeoutMs;
+        timeouts.WriteTotalTimeoutMultiplier = 2;
+
+        if (!SetCommTimeouts(m_hSerial, &timeouts)) {
+            SerialLogger::Log("SetCommTimeouts failed", GetLastError());
+            return false;
+        }
+        return true;
+    }
 
 public:
-    SerialPortImpl() : m_hSerial(INVALID_HANDLE_VALUE), m_connected(false) {}
-    
+    SerialPortImpl()
+        : m_hSerial(INVALID_HANDLE_VALUE)
+        , m_connected(false)
+        , m_readTimeoutMs(500)
+        , m_writeDelayMs(50)
+        , m_maxRetryAttempts(10)
+    {}
+
     ~SerialPortImpl() {
         Close();
     }
 
+    void SetTimeouts(int readMs, int writeDelayMs, int maxRetries) {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        m_readTimeoutMs = std::max(100, std::min(10000, readMs));
+        m_writeDelayMs = std::max(10, std::min(1000, writeDelayMs));
+        m_maxRetryAttempts = std::max(1, std::min(50, maxRetries));
+        if (m_connected) {
+            SetTimeoutsInternal();
+        }
+    }
+
     bool Open(const char* portName) {
+        std::lock_guard<std::mutex> lock(m_mutex);
+
         if (m_connected) {
             Close();
         }
 
+        if (!portName || strlen(portName) == 0) {
+            SerialLogger::Log("Open: invalid port name");
+            return false;
+        }
+
         std::string fullPortName = "\\\\.\\";
         fullPortName += portName;
+
+        SerialLogger::Log(("Opening: " + fullPortName).c_str());
 
         m_hSerial = CreateFileA(
             fullPortName.c_str(),
@@ -44,6 +118,7 @@ public:
             NULL);
 
         if (m_hSerial == INVALID_HANDLE_VALUE) {
+            SerialLogger::Log("CreateFile failed", GetLastError());
             return false;
         }
 
@@ -51,12 +126,14 @@ public:
         dcb.DCBlength = sizeof(DCB);
 
         if (!GetCommState(m_hSerial, &dcb)) {
+            SerialLogger::Log("GetCommState failed", GetLastError());
             CloseHandle(m_hSerial);
             m_hSerial = INVALID_HANDLE_VALUE;
             return false;
         }
 
-        // Apply configuration
+        SecureZeroMemory(&dcb, sizeof(DCB));
+        dcb.DCBlength = sizeof(DCB);
         dcb.BaudRate = 38400;
         dcb.ByteSize = 8;
         dcb.StopBits = ONESTOPBIT;
@@ -71,33 +148,29 @@ public:
         dcb.fInX = FALSE;
 
         if (!SetCommState(m_hSerial, &dcb)) {
+            SerialLogger::Log("SetCommState failed", GetLastError());
             CloseHandle(m_hSerial);
             m_hSerial = INVALID_HANDLE_VALUE;
             return false;
         }
 
-        // Configure timeouts - 500ms total timeout
-        COMMTIMEOUTS timeouts = {0};
-        timeouts.ReadIntervalTimeout = 50;
-        timeouts.ReadTotalTimeoutConstant = 500;
-        timeouts.ReadTotalTimeoutMultiplier = 10;
-        timeouts.WriteTotalTimeoutConstant = 500;
-        timeouts.WriteTotalTimeoutMultiplier = 10;
-
-        if (!SetCommTimeouts(m_hSerial, &timeouts)) {
+        if (!SetTimeoutsInternal()) {
             CloseHandle(m_hSerial);
             m_hSerial = INVALID_HANDLE_VALUE;
             return false;
         }
 
-        PurgeComm(m_hSerial, PURGE_RXCLEAR | PURGE_TXCLEAR);
+        ClearBuffers();
 
         m_connected = true;
         m_portName = portName;
+        SerialLogger::Log("Port opened successfully");
         return true;
     }
 
     void Close() {
+        std::lock_guard<std::mutex> lock(m_mutex);
+
         if (m_connected && m_hSerial != INVALID_HANDLE_VALUE) {
             CloseHandle(m_hSerial);
             m_hSerial = INVALID_HANDLE_VALUE;
@@ -107,11 +180,14 @@ public:
     }
 
     bool IsConnected() const {
+        std::lock_guard<std::mutex> lock(const_cast<std::mutex&>(m_mutex));
         return m_connected && (m_hSerial != INVALID_HANDLE_VALUE);
     }
 
     bool Write(const uint8_t* data, int size) {
-        if (!IsConnected() || !data || size <= 0) {
+        std::lock_guard<std::mutex> lock(m_mutex);
+
+        if (!m_connected || !data || size <= 0) {
             return false;
         }
 
@@ -123,11 +199,23 @@ public:
             &bytesWritten,
             NULL);
 
-        return (result && (bytesWritten == static_cast<DWORD>(size)));
+        if (!result) {
+            SerialLogger::Log("WriteFile failed", GetLastError());
+            return false;
+        }
+
+        if (bytesWritten != static_cast<DWORD>(size)) {
+            SerialLogger::Log("WriteFile incomplete");
+            return false;
+        }
+
+        return true;
     }
 
     int Read(uint8_t* buffer, int maxSize) {
-        if (!IsConnected() || !buffer || maxSize <= 0) {
+        std::lock_guard<std::mutex> lock(m_mutex);
+
+        if (!m_connected || !buffer || maxSize <= 0) {
             return -1;
         }
 
@@ -140,6 +228,10 @@ public:
             NULL);
 
         if (!result) {
+            DWORD err = GetLastError();
+            if (err != ERROR_TIMEOUT) {
+                SerialLogger::Log("ReadFile failed", err);
+            }
             return -1;
         }
 
@@ -147,66 +239,78 @@ public:
     }
 
     bool SendPacket(const uint8_t* data, int size) {
-        if (!IsConnected()) {
+        std::lock_guard<std::mutex> lock(m_mutex);
+
+        if (!m_connected) {
             return false;
         }
 
-        PurgeComm(m_hSerial, PURGE_RXCLEAR | PURGE_TXCLEAR);
+        ClearBuffers();
         return Write(data, size);
     }
 
     bool WriteBinaryCommand(uint8_t maskBoard1, uint8_t maskBoard2) {
-        if (!IsConnected()) {
+        std::lock_guard<std::mutex> lock(m_mutex);
+
+        if (!m_connected) {
             return false;
         }
 
-        uint8_t packet[6] = {0x31, 0x40, maskBoard1, maskBoard2, 0x00, 0x00}; // "1@" in hex
-        
-        PurgeComm(m_hSerial, PURGE_RXCLEAR | PURGE_TXCLEAR);
-        
+        uint8_t packet[6] = {0x31, 0x40, maskBoard1, maskBoard2, 0x00, 0x00};
+
+        ClearBuffers();
+
         if (!Write(packet, sizeof(packet))) {
             return false;
         }
 
-        // Small delay to allow hardware processing
-        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        m_mutex.unlock();
+        std::this_thread::sleep_for(std::chrono::milliseconds(m_writeDelayMs));
         return true;
     }
 
-    bool ReadStatus(uint8_t* board1Status, uint8_t* board2Status) {
-        if (!IsConnected() || !board1Status || !board2Status) {
+    bool ReadStatus(uint8_t* board1Status, uint8_t* board2Status, int expectedBytes = 6) {
+        std::lock_guard<std::mutex> lock(m_mutex);
+
+        if (!m_connected || !board1Status || !board2Status) {
             return false;
         }
 
-        uint8_t command[6] = {0x31, 0x3F, 0x30, 0x30, 0x30, 0x30}; // "1?0000" in hex
-        
-        PurgeComm(m_hSerial, PURGE_RXCLEAR | PURGE_TXCLEAR);
-        
+        expectedBytes = std::max(1, std::min(64, expectedBytes));
+
+        uint8_t command[6] = {0x31, 0x3F, 0x30, 0x30, 0x30, 0x30};
+
+        ClearBuffers();
+
         if (!Write(command, sizeof(command))) {
             return false;
         }
 
-        // Wait for response
-        uint8_t response[6];
+        std::vector<uint8_t> response(expectedBytes);
         int bytesRead = 0;
         int totalBytes = 0;
         int attempts = 0;
-        
-        while (totalBytes < 6 && attempts < 10) {
-            bytesRead = Read(response + totalBytes, 6 - totalBytes);
+
+        m_mutex.unlock();
+
+        while (totalBytes < expectedBytes && attempts < m_maxRetryAttempts) {
+            bytesRead = Read(response.data() + totalBytes, expectedBytes - totalBytes);
             if (bytesRead > 0) {
                 totalBytes += bytesRead;
             }
             attempts++;
-            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            std::this_thread::sleep_for(std::chrono::milliseconds(m_writeDelayMs));
         }
 
-        if (totalBytes == 6 && response[0] == 0x31 && response[1] == 0x3F) {
+        std::lock_guard<std::mutex> lock2(m_mutex);
+
+        if (totalBytes >= 4 && response[0] == 0x31 && response[1] == 0x3F) {
             *board1Status = response[2];
             *board2Status = response[3];
             return true;
         }
 
+        SerialLogger::Log("ReadStatus: invalid response");
         return false;
     }
 
@@ -219,17 +323,21 @@ public:
 
 SERIAL_API SERIAL_HANDLE Serial_Create(void) {
     try {
-        SerialPortImpl* port = new SerialPortImpl();
-        return static_cast<SERIAL_HANDLE>(port);
+        std::unique_ptr<SerialPortImpl> port(new (std::nothrow) SerialPortImpl());
+        if (!port) {
+            SerialLogger::Log("Serial_Create: allocation failed");
+            return nullptr;
+        }
+        return static_cast<SERIAL_HANDLE>(port.release());
     } catch (...) {
-        return NULL;
+        SerialLogger::Log("Serial_Create: exception");
+        return nullptr;
     }
 }
 
 SERIAL_API void Serial_Destroy(SERIAL_HANDLE h) {
     if (h) {
-        SerialPortImpl* port = static_cast<SerialPortImpl*>(h);
-        delete port;
+        std::unique_ptr<SerialPortImpl> port(static_cast<SerialPortImpl*>(h));
     }
 }
 
@@ -257,7 +365,7 @@ SERIAL_API bool Serial_IsConnected(SERIAL_HANDLE h) {
 }
 
 SERIAL_API bool Serial_Write(SERIAL_HANDLE h, const uint8_t* data, int size) {
-    if (!h || !data || size <= 0) {
+    if (!h || !data || size <= 0 || size > 65536) {
         return false;
     }
     SerialPortImpl* port = static_cast<SerialPortImpl*>(h);
@@ -265,7 +373,7 @@ SERIAL_API bool Serial_Write(SERIAL_HANDLE h, const uint8_t* data, int size) {
 }
 
 SERIAL_API int Serial_Read(SERIAL_HANDLE h, uint8_t* buffer, int maxSize) {
-    if (!h || !buffer || maxSize <= 0) {
+    if (!h || !buffer || maxSize <= 0 || maxSize > 65536) {
         return -1;
     }
     SerialPortImpl* port = static_cast<SerialPortImpl*>(h);
@@ -273,7 +381,7 @@ SERIAL_API int Serial_Read(SERIAL_HANDLE h, uint8_t* buffer, int maxSize) {
 }
 
 SERIAL_API bool Serial_SendPacket(SERIAL_HANDLE h, const uint8_t* data, int size) {
-    if (!h || !data || size <= 0) {
+    if (!h || !data || size <= 0 || size > 65536) {
         return false;
     }
     SerialPortImpl* port = static_cast<SerialPortImpl*>(h);
@@ -289,7 +397,7 @@ SERIAL_API bool Serial_WriteBinaryCommand(SERIAL_HANDLE h, uint8_t maskBoard1, u
 }
 
 SERIAL_API bool Serial_ReadStatus(SERIAL_HANDLE h, uint8_t* board1Status, uint8_t* board2Status) {
-    if (!h) {
+    if (!h || !board1Status || !board2Status) {
         return false;
     }
     SerialPortImpl* port = static_cast<SerialPortImpl*>(h);
