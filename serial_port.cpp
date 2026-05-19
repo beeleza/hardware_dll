@@ -53,6 +53,51 @@ private:
         }
     }
 
+    // Internal write — caller must hold m_mutex
+    bool WriteInternal(const uint8_t* data, int size) {
+        if (!m_connected || !data || size <= 0) {
+            return false;
+        }
+        DWORD bytesWritten;
+        BOOL result = WriteFile(m_hSerial, data, static_cast<DWORD>(size), &bytesWritten, NULL);
+        if (!result) {
+            SerialLogger::Log("WriteFile failed", GetLastError());
+            return false;
+        }
+        if (bytesWritten != static_cast<DWORD>(size)) {
+            SerialLogger::Log("WriteFile incomplete");
+            return false;
+        }
+        return true;
+    }
+
+    // Internal read — caller must hold m_mutex
+    int ReadInternal(uint8_t* buffer, int maxSize) {
+        if (!m_connected || !buffer || maxSize <= 0) {
+            return -1;
+        }
+        DWORD bytesRead;
+        BOOL result = ReadFile(m_hSerial, buffer, static_cast<DWORD>(maxSize), &bytesRead, NULL);
+        if (!result) {
+            DWORD err = GetLastError();
+            if (err != ERROR_TIMEOUT) {
+                SerialLogger::Log("ReadFile failed", err);
+            }
+            return -1;
+        }
+        return static_cast<int>(bytesRead);
+    }
+
+    // Internal close — caller must hold m_mutex
+    void CloseInternal() {
+        if (m_connected && m_hSerial != INVALID_HANDLE_VALUE) {
+            CloseHandle(m_hSerial);
+            m_hSerial = INVALID_HANDLE_VALUE;
+        }
+        m_connected = false;
+        m_portName.clear();
+    }
+
     bool SetTimeoutsInternal() {
         COMMTIMEOUTS timeouts = {0};
         timeouts.ReadIntervalTimeout = std::max(10, m_readTimeoutMs / 10);
@@ -95,7 +140,7 @@ public:
         std::lock_guard<std::mutex> lock(m_mutex);
 
         if (m_connected) {
-            Close();
+            CloseInternal();
         }
 
         if (!portName || strlen(portName) == 0) {
@@ -170,13 +215,7 @@ public:
 
     void Close() {
         std::lock_guard<std::mutex> lock(m_mutex);
-
-        if (m_connected && m_hSerial != INVALID_HANDLE_VALUE) {
-            CloseHandle(m_hSerial);
-            m_hSerial = INVALID_HANDLE_VALUE;
-        }
-        m_connected = false;
-        m_portName.clear();
+        CloseInternal();
     }
 
     bool IsConnected() const {
@@ -186,56 +225,12 @@ public:
 
     bool Write(const uint8_t* data, int size) {
         std::lock_guard<std::mutex> lock(m_mutex);
-
-        if (!m_connected || !data || size <= 0) {
-            return false;
-        }
-
-        DWORD bytesWritten;
-        BOOL result = WriteFile(
-            m_hSerial,
-            data,
-            static_cast<DWORD>(size),
-            &bytesWritten,
-            NULL);
-
-        if (!result) {
-            SerialLogger::Log("WriteFile failed", GetLastError());
-            return false;
-        }
-
-        if (bytesWritten != static_cast<DWORD>(size)) {
-            SerialLogger::Log("WriteFile incomplete");
-            return false;
-        }
-
-        return true;
+        return WriteInternal(data, size);
     }
 
     int Read(uint8_t* buffer, int maxSize) {
         std::lock_guard<std::mutex> lock(m_mutex);
-
-        if (!m_connected || !buffer || maxSize <= 0) {
-            return -1;
-        }
-
-        DWORD bytesRead;
-        BOOL result = ReadFile(
-            m_hSerial,
-            buffer,
-            static_cast<DWORD>(maxSize),
-            &bytesRead,
-            NULL);
-
-        if (!result) {
-            DWORD err = GetLastError();
-            if (err != ERROR_TIMEOUT) {
-                SerialLogger::Log("ReadFile failed", err);
-            }
-            return -1;
-        }
-
-        return static_cast<int>(bytesRead);
+        return ReadInternal(buffer, maxSize);
     }
 
     bool SendPacket(const uint8_t* data, int size) {
@@ -246,63 +241,82 @@ public:
         }
 
         ClearBuffers();
-        return Write(data, size);
+        return WriteInternal(data, size);
     }
 
     bool WriteBinaryCommand(uint8_t maskBoard1, uint8_t maskBoard2) {
-        std::lock_guard<std::mutex> lock(m_mutex);
+        int delayMs;
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
 
-        if (!m_connected) {
-            return false;
-        }
+            if (!m_connected) {
+                return false;
+            }
 
-        uint8_t packet[6] = {0x31, 0x40, maskBoard1, maskBoard2, 0x00, 0x00};
+            uint8_t packet[6] = {0x31, 0x40, maskBoard1, maskBoard2, 0x00, 0x00};
 
-        ClearBuffers();
+            ClearBuffers();
 
-        if (!Write(packet, sizeof(packet))) {
-            return false;
-        }
+            if (!WriteInternal(packet, sizeof(packet))) {
+                return false;
+            }
 
-        m_mutex.unlock();
-        std::this_thread::sleep_for(std::chrono::milliseconds(m_writeDelayMs));
+            delayMs = m_writeDelayMs;
+        } // lock released before sleep
+
+        std::this_thread::sleep_for(std::chrono::milliseconds(delayMs));
         return true;
     }
 
     bool ReadStatus(uint8_t* board1Status, uint8_t* board2Status, int expectedBytes = 6) {
-        std::lock_guard<std::mutex> lock(m_mutex);
-
-        if (!m_connected || !board1Status || !board2Status) {
+        if (!board1Status || !board2Status) {
             return false;
         }
 
         expectedBytes = std::max(1, std::min(64, expectedBytes));
 
-        uint8_t command[6] = {0x31, 0x3F, 0x30, 0x30, 0x30, 0x30};
+        int delayMs;
+        int maxRetries;
 
-        ClearBuffers();
+        // Send command, then release lock before the read retry loop
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
 
-        if (!Write(command, sizeof(command))) {
-            return false;
+            if (!m_connected) {
+                return false;
+            }
+
+            uint8_t command[6] = {0x31, 0x3F, 0x30, 0x30, 0x30, 0x30};
+            ClearBuffers();
+
+            if (!WriteInternal(command, sizeof(command))) {
+                return false;
+            }
+
+            delayMs = m_writeDelayMs;
+            maxRetries = m_maxRetryAttempts;
         }
 
         std::vector<uint8_t> response(expectedBytes);
-        int bytesRead = 0;
         int totalBytes = 0;
         int attempts = 0;
 
-        m_mutex.unlock();
-
-        while (totalBytes < expectedBytes && attempts < m_maxRetryAttempts) {
-            bytesRead = Read(response.data() + totalBytes, expectedBytes - totalBytes);
-            if (bytesRead > 0) {
-                totalBytes += bytesRead;
+        while (totalBytes < expectedBytes && attempts < maxRetries) {
+            {
+                std::lock_guard<std::mutex> lock(m_mutex);
+                if (!m_connected) {
+                    return false;
+                }
+                int bytesRead = ReadInternal(response.data() + totalBytes, expectedBytes - totalBytes);
+                if (bytesRead > 0) {
+                    totalBytes += bytesRead;
+                }
             }
             attempts++;
-            std::this_thread::sleep_for(std::chrono::milliseconds(m_writeDelayMs));
+            if (totalBytes < expectedBytes) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(delayMs));
+            }
         }
-
-        std::lock_guard<std::mutex> lock2(m_mutex);
 
         if (totalBytes >= 4 && response[0] == 0x31 && response[1] == 0x3F) {
             *board1Status = response[2];
