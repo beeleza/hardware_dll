@@ -318,9 +318,9 @@ public:
             }
         }
 
-        if (totalBytes >= 4 && response[0] == 0x31 && response[1] == 0x3F) {
-            *board1Status = response[2];
-            *board2Status = response[3];
+        if (totalBytes >= 6 && response[0] == 0x31 && response[1] == 0x3F) {
+            *board1Status = response[4];
+            *board2Status = response[5];
             return true;
         }
 
